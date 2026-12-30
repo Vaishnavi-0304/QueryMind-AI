@@ -50,14 +50,60 @@ code, pre, .stCodeBlock, .qm-mono {
     color: var(--qm-text);
 }
 
-/* Clean Streamlit chrome */
-#MainMenu { visibility: hidden; }
+/* Clean Streamlit chrome without hiding the sidebar expand/collapse toggle */
+#MainMenu,
+[data-testid="stMainMenu"],
+[data-testid="stAppDeployButton"],
+[data-testid="stToolbarActions"] {
+    visibility: hidden;
+    display: none;
+}
 footer { visibility: hidden; }
-[data-testid="stToolbar"] { visibility: hidden; }
 [data-testid="stHeader"] {
     background: rgba(7, 11, 20, 0.65);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid rgba(148, 163, 184, 0.06);
+    visibility: visible !important;
+    z-index: 1000 !important;
+}
+[data-testid="stToolbar"] {
+    visibility: visible !important;
+    z-index: 1000 !important;
+}
+
+/* Keep sidebar expand & collapse controls permanently visible and clickable */
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="stSidebarCollapseButton"] {
+    visibility: visible !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    z-index: 1001 !important;
+}
+
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapsedControl"] button {
+    background: rgba(15, 23, 42, 0.85) !important;
+    border: 1px solid rgba(56, 189, 248, 0.35) !important;
+    border-radius: 10px !important;
+    color: #E2E8F0 !important;
+    transition: background 0.18s ease, border-color 0.18s ease !important;
+}
+
+[data-testid="stExpandSidebarButton"]:hover,
+[data-testid="stSidebarCollapsedControl"] button:hover {
+    background: rgba(59, 130, 246, 0.22) !important;
+    border-color: rgba(56, 189, 248, 0.65) !important;
+    color: #FFFFFF !important;
+}
+
+[data-testid="stSidebarCollapseButton"] button {
+    color: #94A3B8 !important;
+}
+
+[data-testid="stSidebarCollapseButton"] button:hover {
+    color: #F8FAFC !important;
+    background: rgba(59, 130, 246, 0.14) !important;
 }
 
 .block-container {

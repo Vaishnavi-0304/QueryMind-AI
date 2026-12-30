@@ -31,7 +31,8 @@ def render_auth_page(mode: str = "login") -> None:
         """
         <style>
             [data-testid="stSidebar"] { display: none !important; }
-            [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stExpandSidebarButton"] { display: none !important; }
         </style>
         """,
         unsafe_allow_html=True,

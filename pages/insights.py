@@ -387,16 +387,18 @@ def _render_query_activity(auth_user: Dict[str, Any]) -> None:
 
     c3, c4 = st.columns(2, gap="medium")
     with c3:
-        by_prov = hdf["provider"].replace("", "Manual").fillna("Manual").value_counts().reset_index()
-        by_prov.columns = ["provider", "queries"]
-        fig3 = px.bar(
-            by_prov,
-            x="provider",
-            y="queries",
-            title="Usage by AI Provider",
+        perf_df = hdf.dropna(subset=["created_dt"]).sort_values("created_dt").tail(30)
+        fig3 = px.line(
+            perf_df,
+            x="created_dt",
+            y="execution_ms",
+            markers=True,
+            title="Recent Query Execution Time (ms)",
             template="plotly_dark",
             color_discrete_sequence=["#8B5CF6"],
         )
+        fig3.update_xaxes(title_text="Time")
+        fig3.update_yaxes(title_text="Duration (ms)")
         st.plotly_chart(_style_fig(fig3), use_container_width=True)
 
     with c4:

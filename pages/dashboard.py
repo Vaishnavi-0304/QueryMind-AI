@@ -12,7 +12,6 @@ from components.ui_components import (
     render_empty_state,
     render_metric_card,
     render_page_header,
-    render_provider_badge,
     render_status_badge,
 )
 from services.history_service import count_user_queries, list_user_history
@@ -88,7 +87,6 @@ def render(auth_user: Dict[str, Any]) -> None:
                 db_name = html.escape(str(item.get("database_name", "Database")))
                 ts = html.escape(format_timestamp(item.get("created_at")))
                 status_badge = render_status_badge(item.get("execution_status", ""))
-                prov_badge = render_provider_badge(item.get("provider", ""))
                 rows = int(item.get("result_count") or 0)
 
                 with st.container(border=True):
@@ -105,7 +103,6 @@ def render(auth_user: Dict[str, Any]) -> None:
                             <span>{rows} rows</span>
                             <span>·</span>
                             <span>{ts}</span>
-                            {prov_badge}
                         </div>
                         """,
                         unsafe_allow_html=True,

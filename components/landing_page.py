@@ -14,7 +14,7 @@ FEATURES = [
     (
         "🤖",
         "AI SQL Generation",
-        "Multi-provider AI engine (Gemini, Groq, OpenRouter) with automatic fallback converts plain English into accurate SQLite SQL.",
+        "Intelligent multi-model AI engine with automatic reliability fallback converts plain English into accurate SQLite SQL.",
     ),
     (
         "💬",
@@ -89,7 +89,8 @@ def render_landing_page() -> None:
         """
         <style>
             [data-testid="stSidebar"] { display: none !important; }
-            [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stExpandSidebarButton"] { display: none !important; }
         </style>
         """,
         unsafe_allow_html=True,

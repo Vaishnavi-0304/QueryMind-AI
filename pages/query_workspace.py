@@ -16,7 +16,6 @@ from components.ui_components import (
     render_active_db_selector,
     render_empty_state,
     render_page_header,
-    render_provider_badge,
 )
 from services.ai_service import PROVIDER_NAMES, generate_sql, get_configured_providers
 from services.database_service import fetch_database_bytes
@@ -491,12 +490,8 @@ def render(auth_user: Dict[str, Any]) -> None:
     st.markdown("### Query Results")
     if last_res.get("sql"):
         with st.container(border=True):
-            badge_html = render_provider_badge(last_res.get("provider", ""))
             st.markdown(
-                f"<div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;'>"
-                f"<strong>Formatted SQL</strong>"
-                f"<div>{badge_html}</div>"
-                f"</div>",
+                "<div style='margin-bottom:8px;'><strong>Formatted SQL</strong></div>",
                 unsafe_allow_html=True,
             )
             # Native st.code provides a built-in one-click Copy button
