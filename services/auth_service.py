@@ -193,6 +193,50 @@ def login_user(email: str, password: str) -> Tuple[bool, str, Dict[str, Any] | N
 
 def refresh_user_session(refresh_token: str) -> Dict[str, Any] | None:
     """Refresh an expired or restored Supabase session using the refresh token."""
+    import logging
+
+    logger = logging.getLogger("querymind")
+
+    if not refresh_token or not is_supabase_configured():
+        logger.warning("Session restore skipped: missing token or Supabase configuration.")
+        return None
+
+    try:
+        client = create_anon_client()
+        response = client.auth.refresh_session(refresh_token)
+
+        user = getattr(response, "user", None)
+        session = getattr(response, "session", None)
+
+        if user and session and getattr(session, "access_token", None):
+            metadata = getattr(user, "user_metadata", None) or {}
+
+            profile = fetch_or_create_profile(
+                access_token=session.access_token,
+                user_id=str(user.id),
+                email=str(getattr(user, "email", "") or ""),
+                full_name=str(metadata.get("full_name", "") or ""),
+            )
+
+            auth_data = _session_to_dict(
+                session, user, profile_name=profile.get("full_name", "")
+            )
+
+            if not auth_data.get("created_at") and profile.get("created_at"):
+                auth_data["created_at"] = str(profile["created_at"])
+
+            logger.info("Session restore succeeded.")
+            return auth_data
+
+        logger.warning("Session restore failed: Supabase returned no valid session.")
+    except Exception as exc:
+        logger.warning(
+            "Session restore failed with exception type: %s",
+            type(exc).__name__,
+        )
+
+    return None
+    """Refresh an expired or restored Supabase session using the refresh token."""
     if not refresh_token or not is_supabase_configured():
         return None
     try:
