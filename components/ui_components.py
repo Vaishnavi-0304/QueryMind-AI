@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -11,7 +12,7 @@ from typing import Any, Dict, List, Tuple
 import streamlit as st
 
 from services.database_service import list_user_databases
-from utils.helpers import get_display_name
+from utils.helpers import get_display_name, pluralize
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 LOGO_SYMBOL_PATH = ASSETS_DIR / "logo.png"
@@ -38,12 +39,12 @@ def inject_css() -> None:
 
 
 def render_brand_html(compact: bool = False) -> str:
-    """Return consistent HTML markup using the compact local symbol-only QueryMind AI logo."""
+    """Return consistent HTML markup using the compact local circular QueryMind AI logo."""
     logo_uri = _load_image_data_uri(str(LOGO_SYMBOL_PATH))
     if logo_uri:
         icon_html = f'<img src="{logo_uri}" alt="QueryMind AI" class="qm-logo-symbol" />'
     else:
-        icon_html = '<div class="qm-brand-title" style="width:42px;text-align:center;">Q</div>'
+        icon_html = '<div class="qm-brand-title" style="width:46px;text-align:center;">Q</div>'
     tagline_html = "" if compact else '<div class="qm-brand-tagline">ASK. QUERY. DISCOVER.</div>'
     return (
         '<div class="qm-brand-row">'
@@ -57,16 +58,16 @@ def render_brand_html(compact: bool = False) -> str:
 
 
 def render_full_logo_html(variant: str = "hero") -> str:
-    """Return HTML markup for the full local QueryMind AI logo with preserved aspect ratio."""
+    """Return HTML markup for the complete circular QueryMind AI logo (with name & tagline)."""
     full_uri = _load_image_data_uri(str(LOGO_FULL_PATH))
     if not full_uri:
         return render_brand_html(compact=False)
     css_class = "qm-logo-full qm-logo-full-auth" if variant == "auth" else "qm-logo-full qm-logo-full-hero"
-    return f'<img src="{full_uri}" alt="QueryMind AI" class="{css_class}" />'
+    return f'<img src="{full_uri}" alt="QueryMind AI — ASK. QUERY. DISCOVER." class="{css_class}" />'
 
 
 def render_page_header(title: str, subtitle: str, user: Dict[str, Any] | None = None) -> None:
-    """Render the consistent top application bar with user identity pill."""
+    """Render the consistent top application bar with title, subtitle, and user pill."""
     safe_title = html.escape(title)
     safe_subtitle = html.escape(subtitle)
     user_pill = ""
@@ -168,6 +169,106 @@ def get_db_bytes_cache() -> Dict[str, bytes]:
     return cache
 
 
+# Session-state keys that belong strictly to the currently active database.
+# Never include user-wide state (auth_user, _user_databases, query history, etc.).
+DATABASE_SCOPED_STATE_KEYS = (
+    "ws_last_result",
+    "ws_sql_editor",
+    "ws_question_input",
+    "_pending_ws_question",
+    "ws_quick_reuse",
+    "ws_chart_type",
+    "ws_chart_x",
+    "ws_chart_y",
+    "schema_search",
+    "ins_table_selector",
+    "ins_chart_type",
+    "ins_x",
+    "ins_y",
+    "ins_y_empty",
+    "ins_agg",
+)
+
+DATABASE_SCOPED_STATE_PREFIXES = (
+    "ws_chart_",
+    "ws_download_csv_",
+    "ws_fullscreen_",
+    "ws_ex_",
+    "er_show_inferred_",
+    "ins_table_selector_",
+    "ins_chart_type_",
+    "ins_x_",
+    "ins_y_",
+    "ins_y_empty_",
+    "ins_agg_",
+    "ins_ask_",
+    "_ai_insights_",
+)
+
+DB_SELECTOR_WIDGET_KEYS = (
+    "ws_db_selector",
+    "schema_db_selector",
+    "ins_db_selector",
+)
+
+
+def result_matches_database(result: Dict[str, Any] | None, database_id: str | None) -> bool:
+    """Strictly verify a result/export payload carries a non-empty database_id matching the active DB."""
+    if not isinstance(result, dict) or not database_id:
+        return False
+    res_db_id = result.get("database_id")
+    if res_db_id is None or str(res_db_id).strip() == "":
+        return False
+    return str(res_db_id) == str(database_id)
+
+
+def build_export_filename(database_name: str, suffix: str = "results", ext: str = "csv") -> str:
+    """Build a safe, database-specific export filename."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(database_name or "querymind")).strip("_").lower()
+    if not slug:
+        slug = "querymind"
+    clean_ext = ext.lstrip(".") or "csv"
+    clean_suffix = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(suffix or "")).strip("_").lower()
+    base = f"{slug[:48]}_{clean_suffix}" if clean_suffix else slug[:48]
+    return f"{base}.{clean_ext}"
+
+
+def clear_database_scoped_state(clear_selectors: bool = False) -> None:
+    """Clear all database-specific UI/query/chart/export state without touching user-wide state."""
+    for key in DATABASE_SCOPED_STATE_KEYS:
+        st.session_state.pop(key, None)
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(DATABASE_SCOPED_STATE_PREFIXES):
+            st.session_state.pop(key, None)
+    if clear_selectors:
+        for key in DB_SELECTOR_WIDGET_KEYS:
+            st.session_state.pop(key, None)
+
+
+def set_active_database(database_id: str | None, *, clear_selectors: bool = True) -> bool:
+    """
+    Set the active database and clear stale state from the previous database
+    whenever the selected database actually changes. Returns True if changed.
+    """
+    prev_id = st.session_state.get("_last_active_database_id")
+    if prev_id is None:
+        prev_id = st.session_state.get("active_database_id")
+
+    new_norm = str(database_id) if database_id is not None else None
+    prev_norm = str(prev_id) if prev_id is not None else None
+    changed = prev_norm != new_norm
+
+    st.session_state["active_database_id"] = database_id
+    st.session_state["_last_active_database_id"] = database_id
+
+    if changed and prev_norm is not None:
+        clear_database_scoped_state(clear_selectors=clear_selectors)
+    elif changed and clear_selectors:
+        for key in DB_SELECTOR_WIDGET_KEYS:
+            st.session_state.pop(key, None)
+    return changed
+
+
 def load_user_databases_cached(auth_user: Dict[str, Any], force_refresh: bool = False) -> Tuple[bool, str, List[Dict[str, Any]]]:
     """Load the authenticated user's database list with optional session refresh."""
     if not force_refresh and isinstance(st.session_state.get("_user_databases"), list):
@@ -179,7 +280,7 @@ def load_user_databases_cached(auth_user: Dict[str, Any], force_refresh: bool = 
         active_id = st.session_state.get("active_database_id")
         valid_ids = {d["id"] for d in dbs}
         if active_id not in valid_ids:
-            st.session_state["active_database_id"] = dbs[0]["id"] if dbs else None
+            set_active_database(dbs[0]["id"] if dbs else None, clear_selectors=True)
     return ok, err, dbs
 
 
@@ -196,15 +297,21 @@ def render_active_db_selector(
     ids = list(id_to_db.keys())
 
     current_id = st.session_state.get("active_database_id")
-    if current_id not in id_to_db:
+    if current_id is None or str(current_id) not in id_to_db:
         current_id = ids[0]
-        st.session_state["active_database_id"] = current_id
+        set_active_database(current_id, clear_selectors=True)
+    else:
+        current_id = str(current_id)
 
     def _format_db(db_id: str) -> str:
         d = id_to_db[db_id]
         kind = str(d.get("file_type", "sqlite")).upper()
         tbls = int(d.get("table_count") or 0)
-        return f"{d.get('database_name', 'Untitled')}  ({kind} · {tbls} tables)"
+        return f"{d.get('database_name', 'Untitled')}  ({kind} · {pluralize(tbls, 'table')})"
+
+    # Keep widget value aligned with active_database_id when switched from another page
+    if key in st.session_state and str(st.session_state[key]) != current_id:
+        st.session_state.pop(key, None)
 
     selected_id = st.selectbox(
         label,
@@ -213,8 +320,17 @@ def render_active_db_selector(
         format_func=_format_db,
         key=key,
     )
+    prev_id = st.session_state.get("_last_active_database_id")
+    if prev_id is not None and str(prev_id) != str(selected_id):
+        # Clear all stale state from the previous database without deleting the active widget key
+        clear_database_scoped_state(clear_selectors=False)
+        for other_key in DB_SELECTOR_WIDGET_KEYS:
+            if other_key != key:
+                st.session_state.pop(other_key, None)
+
     st.session_state["active_database_id"] = selected_id
-    return id_to_db[selected_id]
+    st.session_state["_last_active_database_id"] = selected_id
+    return id_to_db[str(selected_id)]
 
 
 def render_footer_html() -> str:
@@ -235,6 +351,10 @@ def render_footer_html() -> str:
                 </span>
             </div>
             <div>ASK. QUERY. DISCOVER. · AI-Powered SQL &amp; Data Analytics Platform.</div>
+            <div class="qm-footer-links">
+                <a href="?page=privacy" target="_self">Privacy Policy</a>
+                <a href="?page=terms" target="_self">Terms of Service</a>
+            </div>
         </div>
         <div style="text-align:right;">
             <div>© 2026 QueryMind AI. All rights reserved.</div>

@@ -12,9 +12,9 @@ toolbarMode = "minimal"
 
 [server]
 headless = true
-maxUploadSize = 25
+maxUploadSize = 200
 enableXsrfProtection = true
-enableCORS = false
+enableCORS = true
 
 [browser]
 gatherUsageStats = false

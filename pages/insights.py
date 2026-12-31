@@ -21,20 +21,34 @@ from services.database_service import fetch_database_bytes
 from services.history_service import list_user_history
 from services.schema_service import inspect_sqlite_schema
 from services.sql_service import execute_readonly_query
-from utils.security import check_rate_limit, quote_identifier, redact_secrets
+from utils.chart_recommender import recommend_charts
+from utils.security import (
+    check_rate_limit,
+    detect_sensitive_columns,
+    format_user_error,
+    get_max_result_rows,
+    quote_identifier,
+)
 
 
-def _build_profile_summary(df: pd.DataFrame) -> str:
-    """Summarize a DataFrame statistically without exposing raw bulk rows to external AI."""
+def _build_profile_summary(df: pd.DataFrame) -> tuple[str, list[str]]:
+    """
+    Summarize a DataFrame statistically without exposing raw bulk rows or detected
+    sensitive columns to external AI providers.
+    Returns (summary_text, excluded_sensitive_columns).
+    """
+    sensitive_cols = detect_sensitive_columns([str(c) for c in df.columns])
+    sensitive_set = set(sensitive_cols)
+    safe_cols = [c for c in df.columns if str(c) not in sensitive_set]
+
     lines = [
         f"Sample rows analyzed: {len(df)}",
-        f"Total columns: {len(df.columns)}",
-        f"Missing cells: {int(df.isna().sum().sum())}",
-        f"Duplicate rows: {int(df.duplicated().sum())}",
+        f"Total columns: {len(df.columns)} ({len(sensitive_cols)} excluded as potentially sensitive)",
+        f"Missing cells (non-sensitive columns): {int(df[safe_cols].isna().sum().sum()) if safe_cols else 0}",
         "",
         "Columns:",
     ]
-    for col in df.columns[:25]:
+    for col in safe_cols[:25]:
         dtype = str(df[col].dtype)
         nulls = int(df[col].isna().sum())
         uniq = int(df[col].nunique(dropna=True))
@@ -50,7 +64,69 @@ def _build_profile_summary(df: pd.DataFrame) -> str:
         lines.append(
             f"- {col} ({dtype}): nulls={nulls}, unique={uniq}, top={top_vals}"
         )
-    return "\n".join(lines)
+    return "\n".join(lines), sensitive_cols
+
+
+def _ensure_unique_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a shallow copy with a clean RangeIndex and unique string column names."""
+    clean = df.reset_index(drop=True).copy()
+    seen: dict[str, int] = {}
+    unique_cols: list[str] = []
+    for raw_col in clean.columns:
+        base = str(raw_col)
+        count = seen.get(base, 0)
+        if count == 0:
+            unique_cols.append(base)
+        else:
+            candidate = f"{base}_{count + 1}"
+            while candidate in seen:
+                count += 1
+                candidate = f"{base}_{count + 1}"
+            unique_cols.append(candidate)
+            seen[candidate] = 1
+        seen[base] = count + 1
+    clean.columns = unique_cols
+    return clean
+
+
+def _unique_metric_name(preferred: str, x_col: str, fallback: str = "metric_value") -> str:
+    """Guarantee an aggregated metric column name never collides with the group column."""
+    if preferred != x_col:
+        return preferred
+    return fallback if fallback != x_col else f"{preferred}_value"
+
+
+def _build_grouped_counts(df: pd.DataFrame, x_col: str, preferred_metric: str = "count") -> tuple[pd.DataFrame, str]:
+    """Safely compute value counts without reset_index() column/index name collisions."""
+    series = df.groupby(x_col, dropna=False).size()
+    metric_col = _unique_metric_name(preferred_metric, x_col, fallback="row_count")
+    grouped = pd.DataFrame(
+        {
+            x_col: series.index.to_numpy(),
+            metric_col: series.to_numpy(),
+        }
+    )
+    return grouped.sort_values(metric_col, ascending=False), metric_col
+
+
+def _build_grouped_agg(
+    df: pd.DataFrame,
+    x_col: str,
+    y_col: str,
+    agg_key: str,
+    preferred_metric: str | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """Safely aggregate y_col by x_col without reset_index() duplicate-name errors."""
+    series = df.groupby(x_col, dropna=False)[y_col].agg(agg_key)
+    target = preferred_metric if preferred_metric is not None else y_col
+    metric_col = _unique_metric_name(target, x_col, fallback=f"{agg_key}_{y_col}")
+    grouped = pd.DataFrame(
+        {
+            x_col: series.index.to_numpy(),
+            metric_col: series.to_numpy(),
+        }
+    )
+    return grouped.sort_values(metric_col, ascending=False), metric_col
 
 
 def _style_fig(fig):
@@ -100,6 +176,9 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
         )
     if not selected_db:
         return
+    active_db_id = str(selected_db["id"])
+    if str(st.session_state.get("active_database_id", "")) != active_db_id:
+        return
 
     with st.spinner("Loading database tables..."):
         ok_b, err_b, db_bytes = fetch_database_bytes(
@@ -119,17 +198,22 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
         return
 
     with c_tbl:
-        table_name = st.selectbox("Table to Analyze", options=table_names, key="ins_table_selector")
+        table_name = st.selectbox(
+            "Table to Analyze",
+            options=table_names,
+            key=f"ins_table_selector_{active_db_id}",
+        )
 
+    row_cap = get_max_result_rows()
     try:
         df, truncated, _ = execute_readonly_query(
             db_bytes=db_bytes,
-            query=f"SELECT * FROM {quote_identifier(table_name)} LIMIT 1000",
+            query=f"SELECT * FROM {quote_identifier(table_name)} LIMIT {row_cap}",
             allowed_tables=table_names,
-            max_rows=1000,
+            max_rows=row_cap,
         )
     except Exception as exc:
-        st.error(f"Could not read table '{table_name}': {redact_secrets(str(exc))}")
+        st.error(format_user_error(exc, context="sql"))
         return
 
     if df.empty:
@@ -137,7 +221,9 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
         return
 
     if truncated:
-        st.caption("Profiling the first 1,000 rows for responsive performance.")
+        st.caption(f"Profiling the first {row_cap:,} rows (configured safety limit).")
+
+    df = _ensure_unique_columns(df)
 
     # KPI Summary
     missing_total = int(df.isna().sum().sum())
@@ -157,7 +243,14 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
 
     st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
 
-    # Interactive Chart Builder
+    # Smart Chart Recommendations (UI 11)
+    recs = recommend_charts(df)
+    if recs:
+        rec_text = " · ".join(f"**{r['chart_type']}** ({r['reason']})" for r in recs[:3])
+        st.info(f"Recommended charts for `{table_name}`: {rec_text}")
+
+    # Interactive Chart Builder (widget keys scoped to active database and table)
+    chart_scope = f"{active_db_id}_{table_name}"
     with st.container(border=True):
         st.markdown("#### Interactive Chart Builder")
         ch1, ch2, ch3, ch4 = st.columns(4)
@@ -165,43 +258,48 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
             chart_type = st.selectbox(
                 "Chart Type",
                 ["Bar (Aggregated)", "Histogram", "Line", "Scatter", "Pie / Donut", "Box Plot"],
-                key="ins_chart_type",
+                key=f"ins_chart_type_{chart_scope}",
             )
         with ch2:
-            x_col = st.selectbox("X-Axis / Dimension", all_cols, key="ins_x")
+            x_col = st.selectbox("X-Axis / Dimension", all_cols, key=f"ins_x_{chart_scope}")
         with ch3:
             if numeric_cols:
-                y_col = st.selectbox("Y-Axis / Metric", numeric_cols, key="ins_y")
+                y_col = st.selectbox("Y-Axis / Metric", numeric_cols, key=f"ins_y_{chart_scope}")
             else:
                 y_col = None
-                st.selectbox("Y-Axis / Metric", ["(No numeric columns)"], disabled=True, key="ins_y_empty")
+                st.selectbox(
+                    "Y-Axis / Metric",
+                    ["(No numeric columns)"],
+                    disabled=True,
+                    key=f"ins_y_empty_{chart_scope}",
+                )
         with ch4:
             agg_fn = st.selectbox(
                 "Aggregation",
                 ["Sum", "Mean", "Count", "Min", "Max"],
-                key="ins_agg",
+                key=f"ins_agg_{chart_scope}",
                 disabled=(chart_type != "Bar (Aggregated)" and chart_type != "Pie / Donut"),
             )
 
         try:
             if chart_type == "Bar (Aggregated)":
                 if agg_fn == "Count" or y_col is None:
-                    grouped = df.groupby(x_col, dropna=False).size().reset_index(name="count")
+                    grouped, metric_col = _build_grouped_counts(df, x_col, preferred_metric="count")
                     fig = px.bar(
-                        grouped.sort_values("count", ascending=False).head(25),
+                        grouped.head(25),
                         x=x_col,
-                        y="count",
+                        y=metric_col,
                         title=f"Count by {x_col}",
                         template="plotly_dark",
                         color_discrete_sequence=["#3B82F6"],
                     )
                 else:
                     fn = {"Sum": "sum", "Mean": "mean", "Min": "min", "Max": "max"}[agg_fn]
-                    grouped = df.groupby(x_col, dropna=False)[y_col].agg(fn).reset_index()
+                    grouped, metric_col = _build_grouped_agg(df, x_col, y_col, fn, preferred_metric=y_col)
                     fig = px.bar(
-                        grouped.sort_values(y_col, ascending=False).head(25),
+                        grouped.head(25),
                         x=x_col,
-                        y=y_col,
+                        y=metric_col,
                         title=f"{agg_fn} of {y_col} by {x_col}",
                         template="plotly_dark",
                         color_discrete_sequence=["#06B6D4"],
@@ -223,8 +321,9 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
                 if y_col is None:
                     st.info("Line chart requires a numeric Y-axis column.")
                 else:
+                    line_df = df.head(200)
                     fig = px.line(
-                        df.head(200),
+                        line_df,
                         x=x_col,
                         y=y_col,
                         markers=True,
@@ -238,8 +337,9 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
                 if y_col is None:
                     st.info("Scatter chart requires a numeric Y-axis column.")
                 else:
+                    scatter_df = df.head(500)
                     fig = px.scatter(
-                        df.head(500),
+                        scatter_df,
                         x=x_col,
                         y=y_col,
                         title=f"{y_col} vs {x_col}",
@@ -250,17 +350,17 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
 
             elif chart_type == "Pie / Donut":
                 if agg_fn == "Count" or y_col is None:
-                    grouped = df[x_col].astype(str).value_counts().head(10).reset_index()
-                    grouped.columns = [x_col, "value"]
+                    vc = df[x_col].astype(str).value_counts().head(10)
+                    metric_col = _unique_metric_name("value", x_col, fallback="row_count")
+                    grouped = pd.DataFrame({x_col: vc.index.to_numpy(), metric_col: vc.to_numpy()})
                 else:
                     fn = {"Sum": "sum", "Mean": "mean", "Min": "min", "Max": "max"}[agg_fn]
-                    grouped = df.groupby(x_col, dropna=False)[y_col].agg(fn).reset_index()
-                    grouped.columns = [x_col, "value"]
-                    grouped = grouped.sort_values("value", ascending=False).head(10)
+                    grouped, metric_col = _build_grouped_agg(df, x_col, y_col, fn, preferred_metric="value")
+                    grouped = grouped.head(10)
                 fig = px.pie(
                     grouped,
                     names=x_col,
-                    values="value",
+                    values=metric_col,
                     hole=0.45,
                     title=f"Share by {x_col}",
                     template="plotly_dark",
@@ -271,8 +371,9 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
                 if y_col is None:
                     st.info("Box plot requires a numeric Y-axis column.")
                 else:
+                    box_df = df.head(500)
                     fig = px.box(
-                        df.head(500),
+                        box_df,
                         x=x_col,
                         y=y_col,
                         title=f"{y_col} spread across {x_col}",
@@ -291,17 +392,28 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
             "Generates an executive summary and suggested follow-up questions from aggregated column statistics only."
         )
         if not get_configured_providers():
-            st.info("Configure an AI provider key in Streamlit Secrets to enable AI-generated insights.")
+            st.info("Configure an AI API key in Streamlit Secrets to enable AI-generated insights.")
         else:
             ins_key = f"_ai_insights_{selected_db['id']}_{table_name}"
+            detected_sensitive = detect_sensitive_columns([str(c) for c in df.columns])
+            if detected_sensitive:
+                st.caption(
+                    "Potentially sensitive columns detected and automatically excluded from external AI summaries "
+                    f"(best-effort heuristic): {', '.join(detected_sensitive[:6])}."
+                )
             if st.button("Generate AI Insights", type="primary", key="ins_btn_ai"):
-                limit_err = check_rate_limit(st.session_state)
+                limit_err = check_rate_limit(
+                    st.session_state,
+                    bucket_key="ai_insights",
+                    user_id=auth_user["user_id"],
+                    label="AI insights",
+                )
                 if limit_err:
                     st.warning(limit_err)
                 else:
                     with st.spinner("Analyzing statistical profile with AI..."):
                         try:
-                            profile_text = _build_profile_summary(df)
+                            profile_text, _ = _build_profile_summary(df)
                             result = generate_data_insights(
                                 dataset_name=selected_db.get("database_name", "Database"),
                                 table_name=table_name,
@@ -309,7 +421,7 @@ def _render_dataset_insights(auth_user: Dict[str, Any]) -> None:
                             )
                             st.session_state[ins_key] = result
                         except Exception as exc:
-                            st.error(redact_secrets(str(exc)))
+                            st.error(format_user_error(exc, context="AI service"))
 
             cached_insight = st.session_state.get(ins_key)
             if cached_insight:
@@ -355,13 +467,14 @@ def _render_query_activity(auth_user: Dict[str, Any]) -> None:
         )
         return
 
-    hdf = pd.DataFrame(history)
+    hdf = pd.DataFrame(history).reset_index(drop=True)
     hdf["created_dt"] = pd.to_datetime(hdf["created_at"], errors="coerce", utc=True)
     hdf["date"] = hdf["created_dt"].dt.date
 
     c1, c2 = st.columns(2, gap="medium")
     with c1:
-        daily = hdf.groupby("date").size().reset_index(name="queries")
+        daily_series = hdf.groupby("date", dropna=True).size()
+        daily = pd.DataFrame({"date": daily_series.index.to_numpy(), "queries": daily_series.to_numpy()})
         fig1 = px.bar(
             daily,
             x="date",
@@ -373,8 +486,8 @@ def _render_query_activity(auth_user: Dict[str, Any]) -> None:
         st.plotly_chart(_style_fig(fig1), use_container_width=True)
 
     with c2:
-        by_db = hdf["database_name"].fillna("Unknown").value_counts().head(10).reset_index()
-        by_db.columns = ["database", "queries"]
+        db_counts = hdf["database_name"].fillna("Unknown").value_counts().head(10)
+        by_db = pd.DataFrame({"database": db_counts.index.to_numpy(), "queries": db_counts.to_numpy()})
         fig2 = px.pie(
             by_db,
             names="database",
@@ -387,7 +500,7 @@ def _render_query_activity(auth_user: Dict[str, Any]) -> None:
 
     c3, c4 = st.columns(2, gap="medium")
     with c3:
-        perf_df = hdf.dropna(subset=["created_dt"]).sort_values("created_dt").tail(30)
+        perf_df = hdf.dropna(subset=["created_dt"]).sort_values("created_dt").tail(30).reset_index(drop=True)
         fig3 = px.line(
             perf_df,
             x="created_dt",
@@ -402,8 +515,8 @@ def _render_query_activity(auth_user: Dict[str, Any]) -> None:
         st.plotly_chart(_style_fig(fig3), use_container_width=True)
 
     with c4:
-        by_status = hdf["execution_status"].fillna("unknown").value_counts().reset_index()
-        by_status.columns = ["status", "queries"]
+        status_counts = hdf["execution_status"].fillna("unknown").value_counts()
+        by_status = pd.DataFrame({"status": status_counts.index.to_numpy(), "queries": status_counts.to_numpy()})
         fig4 = px.bar(
             by_status,
             x="status",

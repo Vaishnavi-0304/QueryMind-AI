@@ -192,7 +192,7 @@ def login_user(email: str, password: str) -> Tuple[bool, str, Dict[str, Any] | N
 
 
 def refresh_user_session(refresh_token: str) -> Dict[str, Any] | None:
-    """Refresh an expired Supabase access token using the refresh token."""
+    """Refresh an expired or restored Supabase session using the refresh token."""
     if not refresh_token or not is_supabase_configured():
         return None
     try:
@@ -201,7 +201,17 @@ def refresh_user_session(refresh_token: str) -> Dict[str, Any] | None:
         user = getattr(response, "user", None)
         session = getattr(response, "session", None)
         if user and session and getattr(session, "access_token", None):
-            return _session_to_dict(session, user)
+            metadata = getattr(user, "user_metadata", None) or {}
+            profile = fetch_or_create_profile(
+                access_token=session.access_token,
+                user_id=str(user.id),
+                email=str(getattr(user, "email", "") or ""),
+                full_name=str(metadata.get("full_name", "") or ""),
+            )
+            auth_data = _session_to_dict(session, user, profile_name=profile.get("full_name", ""))
+            if not auth_data.get("created_at") and profile.get("created_at"):
+                auth_data["created_at"] = str(profile["created_at"])
+            return auth_data
     except Exception:
         return None
     return None
@@ -265,3 +275,105 @@ def update_profile_name(
         return True, "Profile name updated successfully."
     except Exception as exc:
         return False, _extract_error_message(exc, "Could not update profile name.")
+
+
+def delete_user_account(
+    access_token: str,
+    refresh_token: str,
+    user_id: str,
+) -> Tuple[bool, str, bool]:
+    """
+    Safely delete all data belonging strictly to the authenticated user:
+      1. Deletes uploaded database files from Supabase Storage (<user_id>/...).
+      2. Deletes query_history and uploaded_databases rows owned by user_id.
+      3. Invokes self-only RPC `delete_my_account()` to delete users_profiles and auth.users.
+         If the RPC migration is not installed yet, deletes users_profiles directly and
+         returns (True, message, False) so the caller honestly reports auth record status.
+    Returns (success, message, auth_record_deleted).
+    Never exposes or requires a service-role key.
+    """
+    if not access_token or not user_id:
+        return False, "Authentication required to delete your account.", False
+    if not is_supabase_configured():
+        return False, "Supabase is not configured.", False
+
+    from services.storage_service import delete_database_file, list_user_storage_paths
+
+    try:
+        client = create_user_client(access_token, refresh_token)
+
+        # 1. Gather storage paths from both uploaded_databases metadata and storage prefix
+        paths_to_delete: set[str] = set()
+        try:
+            db_rows = (
+                client.table("uploaded_databases")
+                .select("storage_path")
+                .eq("user_id", user_id)
+                .execute()
+                .data
+                or []
+            )
+            for row in db_rows:
+                sp = str(row.get("storage_path") or "").strip()
+                if sp:
+                    paths_to_delete.add(sp)
+        except Exception as exc:
+            return False, _extract_error_message(exc, "Could not inspect your uploaded databases before deletion."), False
+
+        list_ok, _, listed_paths = list_user_storage_paths(access_token, user_id)
+        if list_ok:
+            paths_to_delete.update(listed_paths)
+
+        storage_failures = 0
+        for sp in sorted(paths_to_delete):
+            del_ok, _ = delete_database_file(access_token, sp, user_id)
+            if not del_ok:
+                storage_failures += 1
+
+        if storage_failures > 0:
+            return (
+                False,
+                "Could not remove all uploaded files from private storage. Account deletion was stopped safely so no orphaned data remains. Please try again.",
+                False,
+            )
+
+        # 2. Remove dependent relational records in safe FK order
+        client.table("query_history").delete().eq("user_id", user_id).execute()
+        client.table("uploaded_databases").delete().eq("user_id", user_id).execute()
+
+        # 3. Attempt full self-only deletion via SECURITY DEFINER RPC (profile + auth.users)
+        auth_record_deleted = False
+        try:
+            client.rpc("delete_my_account", {}).execute()
+            auth_record_deleted = True
+        except Exception:
+            # Fallback: remove users_profiles directly when RPC migration hasn't been executed yet
+            try:
+                client.table("users_profiles").delete().eq("id", user_id).execute()
+            except Exception as prof_exc:
+                return (
+                    False,
+                    _extract_error_message(
+                        prof_exc,
+                        "Your files and query history were deleted, but your profile record could not be removed.",
+                    ),
+                    False,
+                )
+
+        # 4. Invalidate current session best effort
+        logout_user(access_token, refresh_token)
+
+        if auth_record_deleted:
+            return (
+                True,
+                "Your account, uploaded databases, query history, and profile have been permanently deleted.",
+                True,
+            )
+        return (
+            True,
+            "All of your uploaded databases, query history, and profile data have been deleted and you have been signed out. "
+            "To also remove the underlying Supabase Auth login record automatically, run the latest `supabase/schema.sql` migration.",
+            False,
+        )
+    except Exception as exc:
+        return False, _extract_error_message(exc, "Account deletion could not be completed."), False

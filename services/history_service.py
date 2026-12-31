@@ -9,7 +9,7 @@ import pandas as pd
 
 from services.supabase_service import create_user_client
 from utils.helpers import build_result_snapshot
-from utils.security import redact_secrets
+from utils.security import format_user_error
 
 
 def save_query_history(
@@ -53,7 +53,7 @@ def save_query_history(
         row = (resp.data or [None])[0]
         return True, "", row
     except Exception as exc:
-        return False, f"Could not save query history: {redact_secrets(str(exc))[:200]}", None
+        return False, format_user_error(exc, context="history"), None
 
 
 def list_user_history(
@@ -65,25 +65,27 @@ def list_user_history(
     search: str | None = None,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
+    favorites_only: bool = False,
+    pinned_only: bool = False,
 ) -> Tuple[bool, str, List[Dict[str, Any]]]:
-    """Fetch query history belonging strictly to the authenticated user, newest first."""
+    """Fetch query history belonging strictly to the authenticated user (pinned first, then newest)."""
     if not user_id or not access_token:
         return False, "Authentication required.", []
 
-    try:
+    base_cols = (
+        "id, user_id, database_id, database_name, question, generated_sql, "
+        "explanation, provider, execution_status, result_count, execution_ms, "
+        "result_snapshot, created_at"
+    )
+    extended_cols = f"{base_cols}, is_favorite, is_pinned"
+
+    def _run_select(cols: str, include_flag_filters: bool):
         client = create_user_client(access_token)
         query = (
             client.table("query_history")
-            .select(
-                "id, user_id, database_id, database_name, question, generated_sql, "
-                "explanation, provider, execution_status, result_count, execution_ms, "
-                "result_snapshot, created_at"
-            )
+            .select(cols)
             .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .limit(max(1, min(500, limit)))
         )
-
         if database_id and database_id != "ALL":
             query = query.eq("database_id", database_id)
         if status_filter and status_filter != "ALL":
@@ -92,9 +94,30 @@ def list_user_history(
             query = query.gte("created_at", start_date.isoformat())
         if end_date is not None:
             query = query.lte("created_at", end_date.isoformat())
+        if include_flag_filters and favorites_only:
+            query = query.eq("is_favorite", True)
+        if include_flag_filters and pinned_only:
+            query = query.eq("is_pinned", True)
+        if include_flag_filters:
+            query = query.order("is_pinned", desc=True)
+        query = query.order("created_at", desc=True).limit(max(1, min(500, limit)))
+        return query.execute().data or []
 
-        resp = query.execute()
-        rows = resp.data or []
+    try:
+        try:
+            rows = _run_select(extended_cols, include_flag_filters=True)
+        except Exception as col_exc:
+            msg = str(col_exc).lower()
+            if "is_favorite" in msg or "is_pinned" in msg or "column" in msg:
+                # Backward-compatible fallback before schema migration is run
+                rows = _run_select(base_cols, include_flag_filters=False)
+                for r in rows:
+                    r.setdefault("is_favorite", False)
+                    r.setdefault("is_pinned", False)
+                if favorites_only or pinned_only:
+                    rows = []
+            else:
+                raise
 
         if search and search.strip():
             term = search.strip().lower()
@@ -109,12 +132,45 @@ def list_user_history(
 
         return True, "", rows
     except Exception as exc:
-        return False, f"Could not load query history: {redact_secrets(str(exc))[:200]}", []
+        return False, format_user_error(exc, context="history"), []
+
+
+def toggle_history_flag(
+    access_token: str,
+    user_id: str,
+    history_id: str,
+    field: str,
+    value: bool,
+) -> Tuple[bool, str]:
+    """Toggle is_favorite or is_pinned on a single history entry owned by the authenticated user."""
+    if field not in ("is_favorite", "is_pinned"):
+        return False, "Invalid history preference field."
+    if not user_id or not access_token or not history_id:
+        return False, "Invalid request."
+    try:
+        client = create_user_client(access_token)
+        client.table("query_history").update({field: bool(value)}).eq("id", history_id).eq(
+            "user_id", user_id
+        ).execute()
+        return True, ""
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "is_favorite" in msg or "is_pinned" in msg or "column" in msg:
+            return (
+                False,
+                "Please run the latest `supabase/schema.sql` migration in Supabase SQL Editor to enable favourites and pinned queries.",
+            )
+        return False, format_user_error(exc, context="history")
 
 
 def count_user_queries(access_token: str, user_id: str) -> Dict[str, int]:
-    """Return total and successful query counts for the authenticated user."""
-    counts = {"total": 0, "success": 0, "error": 0}
+    """
+    Return query execution counts for the authenticated user.
+    Only rows with execution_status in ('success', 'error') count as executed queries;
+    informational / unexecuted ('no_sql') rows are tracked separately so success rate
+    reflects actual execution outcomes.
+    """
+    counts = {"total": 0, "executed": 0, "success": 0, "error": 0, "no_sql": 0}
     if not user_id or not access_token:
         return counts
     try:
@@ -129,6 +185,8 @@ def count_user_queries(access_token: str, user_id: str) -> Dict[str, int]:
         counts["total"] = len(rows)
         counts["success"] = sum(1 for r in rows if r.get("execution_status") == "success")
         counts["error"] = sum(1 for r in rows if r.get("execution_status") == "error")
+        counts["no_sql"] = sum(1 for r in rows if r.get("execution_status") == "no_sql")
+        counts["executed"] = counts["success"] + counts["error"]
     except Exception:
         pass
     return counts
@@ -143,7 +201,7 @@ def delete_history_entry(access_token: str, user_id: str, history_id: str) -> Tu
         client.table("query_history").delete().eq("id", history_id).eq("user_id", user_id).execute()
         return True, "History entry deleted."
     except Exception as exc:
-        return False, f"Could not delete history entry: {redact_secrets(str(exc))[:200]}"
+        return False, format_user_error(exc, context="history")
 
 
 def clear_all_user_history(access_token: str, user_id: str) -> Tuple[bool, str]:
@@ -155,4 +213,4 @@ def clear_all_user_history(access_token: str, user_id: str) -> Tuple[bool, str]:
         client.table("query_history").delete().eq("user_id", user_id).execute()
         return True, "All personal query history has been cleared."
     except Exception as exc:
-        return False, f"Could not clear history: {redact_secrets(str(exc))[:200]}"
+        return False, format_user_error(exc, context="history")

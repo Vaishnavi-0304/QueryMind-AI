@@ -106,6 +106,20 @@ def df_to_csv_bytes(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False).encode("utf-8")
 
 
+def pluralize(count: int | float, singular: str, plural: str | None = None) -> str:
+    """Format a count with proper singular/plural wording (e.g., '1 query' / '2 queries')."""
+    n = int(count or 0)
+    if plural is None:
+        if singular.endswith("y") and len(singular) > 1 and singular[-2].lower() not in "aeiou":
+            plural = singular[:-1] + "ies"
+        elif singular.endswith(("s", "x", "z", "ch", "sh")):
+            plural = singular + "es"
+        else:
+            plural = singular + "s"
+    word = singular if n == 1 else plural
+    return f"{n:,} {word}"
+
+
 def truncate_text(text: str, limit: int = 80) -> str:
     """Truncate long text with an ellipsis."""
     cleaned = " ".join(str(text or "").split())

@@ -8,6 +8,7 @@ from typing import Any, Dict
 import pandas as pd
 import streamlit as st
 
+from components.er_diagram import render_er_diagram
 from components.ui_components import (
     get_db_bytes_cache,
     load_user_databases_cached,
@@ -18,6 +19,8 @@ from components.ui_components import (
 )
 from services.database_service import fetch_database_bytes
 from services.schema_service import infer_potential_relationships, inspect_sqlite_schema
+from utils.helpers import pluralize
+from utils.security import format_user_error
 
 
 def render(auth_user: Dict[str, Any]) -> None:
@@ -63,7 +66,7 @@ def render(auth_user: Dict[str, Any]) -> None:
     try:
         schema = inspect_sqlite_schema(db_bytes, selected_db.get("database_name", "Database"))
     except Exception as exc:
-        st.error(f"Could not inspect database schema: {exc}")
+        st.error(format_user_error(exc, context="database"))
         return
 
     relationships = infer_potential_relationships(schema)
@@ -97,19 +100,38 @@ def render(auth_user: Dict[str, Any]) -> None:
             or any(search_table in col["name"].lower() for col in t["columns"])
         ]
 
-    tab_tables, tab_rels = st.tabs(["📋 Tables & Columns", "🔗 Relationships"])
+    tab_tables, tab_er, tab_rels = st.tabs(["📋 Tables & Columns", "🕸️ Interactive ER Diagram", "🔗 Relationships"])
+
+    with tab_er:
+        show_inferred = st.checkbox(
+            "Show inferred column-name matches (dashed purple lines)",
+            value=False,
+            key=f"er_show_inferred_{selected_db['id']}",
+            help="Off by default so only explicit database foreign keys are drawn.",
+        )
+        render_er_diagram(
+            schema=schema,
+            relationships=relationships,
+            include_inferred=show_inferred,
+            height=520,
+        )
+        if not schema.get("relationships") and not show_inferred:
+            st.caption(
+                "No explicit foreign key constraints were declared in this database. "
+                "Tables are still shown cleanly without inventing relationships."
+            )
 
     with tab_tables:
         if not tables:
             st.info("No tables match your filter.")
         for idx, tbl in enumerate(tables):
             tbl_name = html.escape(tbl["name"])
-            row_label = f"{tbl['row_count']:,} rows" if isinstance(tbl.get("row_count"), int) else "row count n/a"
+            row_label = pluralize(tbl["row_count"], "row") if isinstance(tbl.get("row_count"), int) else "row count n/a"
             col_count = len(tbl["columns"])
             type_label = tbl["type"].upper()
 
             with st.expander(
-                f"{tbl['name']}   ·   {type_label}   ·   {col_count} columns   ·   {row_label}",
+                f"{tbl['name']}   ·   {type_label}   ·   {pluralize(col_count, 'column')}   ·   {row_label}",
                 expanded=(idx < 3),
             ):
                 col_rows = []

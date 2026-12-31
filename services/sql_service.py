@@ -100,6 +100,25 @@ ALLOWED_SQL_FUNCTIONS: Set[str] = {
 FORBIDDEN_TABLE_PREFIXES = ("sqlite_",)
 
 
+def format_sql_query(query: str) -> Tuple[bool, str]:
+    """
+    Pretty-format a single SQLite query using SQLGlot while preserving query semantics.
+    Does NOT execute the query. Returns (success, formatted_sql_or_error_message).
+    """
+    if not isinstance(query, str) or not query.strip():
+        return False, "Enter a SQL query first to format it."
+
+    try:
+        statements = sqlglot.parse(query.strip(), read="sqlite")
+        non_empty = [stmt for stmt in statements if stmt is not None]
+        if len(non_empty) != 1:
+            return False, "Please enter a single SQL statement to format."
+        formatted = non_empty[0].sql(dialect="sqlite", pretty=True)
+        return True, formatted
+    except SqlglotError as exc:
+        return False, f"Could not format SQL due to a syntax issue: {exc}"
+
+
 def validate_sql(
     query: str,
     allowed_tables: Iterable[str] | None = None,
@@ -232,8 +251,17 @@ def execute_readonly_query(
     if not db_bytes:
         raise ValueError("Selected database content is empty.")
 
-    row_limit = max_rows or get_max_result_rows()
-    timeout_sec = timeout_seconds or get_query_timeout_seconds()
+    configured_limit = get_max_result_rows()
+    if max_rows is None:
+        row_limit = configured_limit
+    else:
+        row_limit = max(1, min(int(max_rows), configured_limit))
+
+    configured_timeout = get_query_timeout_seconds()
+    if timeout_seconds is None:
+        timeout_sec = configured_timeout
+    else:
+        timeout_sec = max(1, min(int(timeout_seconds), 30))
 
     tmp_path = None
     conn = None
@@ -272,7 +300,7 @@ def execute_readonly_query(
         def check_timeout():
             return int(time.monotonic() >= deadline)
 
-        conn.set_progress_handler(check_timeout, 1000)
+        conn.set_progress_handler(check_timeout, 200)
 
         cursor = conn.cursor()
         cursor.execute(query.strip())

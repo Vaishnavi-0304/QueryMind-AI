@@ -1,5 +1,5 @@
 -- =============================================================================
--- QueryMind AI — Supabase PostgreSQL & Storage Schema
+-- QueryMind AI â€” Supabase PostgreSQL & Storage Schema
 -- Run this script in your Supabase Dashboard -> SQL Editor.
 -- =============================================================================
 
@@ -46,8 +46,16 @@ create table if not exists public.query_history (
     result_count integer not null default 0,
     execution_ms integer not null default 0,
     result_snapshot jsonb,
+    is_favorite boolean not null default false,
+    is_pinned boolean not null default false,
     created_at timestamptz not null default timezone('utc', now())
 );
+
+-- Safe additive migrations for existing deployments
+alter table public.query_history
+    add column if not exists is_favorite boolean not null default false;
+alter table public.query_history
+    add column if not exists is_pinned boolean not null default false;
 
 -- =============================================================================
 -- 2. INDEXES
@@ -61,6 +69,9 @@ create index if not exists idx_query_history_user_created
 
 create index if not exists idx_query_history_database_id
     on public.query_history (database_id);
+
+create index if not exists idx_query_history_user_pinned_fav
+    on public.query_history (user_id, is_pinned desc, is_favorite desc, created_at desc);
 
 -- =============================================================================
 -- 3. AUTOMATIC PROFILE TRIGGER
@@ -140,6 +151,12 @@ create policy "Users can update own profile"
     using (auth.uid() = id)
     with check (auth.uid() = id);
 
+drop policy if exists "Users can delete own profile" on public.users_profiles;
+create policy "Users can delete own profile"
+    on public.users_profiles for delete
+    to authenticated
+    using (auth.uid() = id);
+
 -- uploaded_databases policies
 drop policy if exists "Users can view own databases" on public.uploaded_databases;
 create policy "Users can view own databases"
@@ -196,15 +213,20 @@ create policy "Users can delete own history"
 -- 5. SUPABASE STORAGE BUCKET & POLICIES
 -- =============================================================================
 
+-- Note: 209715200 bytes = 200 MiB per file.
+-- Supabase Storage caps individual uploads at 50 MB on the Free plan
+-- (Pro/Team plans allow configuring higher limits up to 500 GB in Storage Settings).
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
     'user-databases',
     'user-databases',
     false,
-    26214400, -- 25 MB limit per file
+    209715200, -- 200 MB limit per file
     null
 )
-on conflict (id) do nothing;
+on conflict (id) do update
+    set public = false,
+        file_size_limit = 52428800;
 
 -- Storage objects are keyed as: <auth.uid()>/<database_id>/<filename>
 drop policy if exists "Users can upload own database files" on storage.objects;
@@ -246,3 +268,30 @@ create policy "Users can delete own database files"
         bucket_id = 'user-databases'
         and (storage.foldername(name))[1] = auth.uid()::text
     );
+
+-- =============================================================================
+-- 6. SELF-ONLY ACCOUNT DELETION RPC (No service-role key needed in app)
+-- =============================================================================
+
+create or replace function public.delete_my_account()
+returns void
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+    caller_id uuid := auth.uid();
+begin
+    if caller_id is null then
+        raise exception 'Authentication required';
+    end if;
+
+    delete from public.query_history where user_id = caller_id;
+    delete from public.uploaded_databases where user_id = caller_id;
+    delete from public.users_profiles where id = caller_id;
+    delete from auth.users where id = caller_id;
+end;
+$$;
+
+revoke all on function public.delete_my_account() from public;
+grant execute on function public.delete_my_account() to authenticated;

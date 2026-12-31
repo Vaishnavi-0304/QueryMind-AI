@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import streamlit as st
 
 from components.ui_components import (
@@ -11,8 +13,38 @@ from components.ui_components import (
     render_full_logo_html,
 )
 from services.auth_service import login_user, register_user, send_password_reset
+from services.session_store import queue_session_cookie_save
 from services.supabase_service import is_supabase_configured
+from utils.security import (
+    AUTH_MAX_REQUESTS_PER_HOUR,
+    AUTH_MAX_REQUESTS_PER_MINUTE,
+    check_rate_limit,
+)
 from utils.validators import validate_email, validate_registration_form
+
+
+def _check_auth_rate_limit(email: str) -> str | None:
+    """Enforce session-scoped and hashed-email process-shared auth rate limits."""
+    session_err = check_rate_limit(
+        st.session_state,
+        bucket_key="_qm_auth_rate_times",
+        max_per_minute=AUTH_MAX_REQUESTS_PER_MINUTE,
+        max_per_hour=AUTH_MAX_REQUESTS_PER_HOUR,
+        label="authentication",
+    )
+    if session_err:
+        return session_err
+    normalized = (email or "").strip().lower()
+    if normalized:
+        email_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+        return check_rate_limit(
+            bucket_key="auth_email",
+            user_id=email_hash,
+            max_per_minute=AUTH_MAX_REQUESTS_PER_MINUTE,
+            max_per_hour=AUTH_MAX_REQUESTS_PER_HOUR,
+            label="authentication",
+        )
+    return None
 
 
 def _set_authenticated_user(auth_data: dict) -> None:
@@ -22,6 +54,8 @@ def _set_authenticated_user(auth_data: dict) -> None:
     st.session_state.pop("_user_databases", None)
     st.session_state.pop("_db_bytes_cache", None)
     st.session_state.pop("active_database_id", None)
+    if auth_data.get("refresh_token"):
+        queue_session_cookie_save(str(auth_data["refresh_token"]))
     st.rerun()
 
 
@@ -89,12 +123,16 @@ def _render_login_card() -> None:
                 elif not password:
                     st.error("Please enter your password.")
                 else:
-                    with st.spinner("Signing you in..."):
-                        ok, msg, auth_data = login_user(email, password)
-                    if ok and auth_data:
-                        _set_authenticated_user(auth_data)
+                    auth_limit = _check_auth_rate_limit(email)
+                    if auth_limit:
+                        st.warning(auth_limit)
                     else:
-                        st.error(msg)
+                        with st.spinner("Signing you in..."):
+                            ok, msg, auth_data = login_user(email, password)
+                        if ok and auth_data:
+                            _set_authenticated_user(auth_data)
+                        else:
+                            st.error(msg)
 
         c1, c2 = st.columns(2)
         with c1:
@@ -147,15 +185,19 @@ def _render_signup_card() -> None:
                 if not valid:
                     st.error(err_msg)
                 else:
-                    with st.spinner("Creating your workspace..."):
-                        ok, msg, auth_data = register_user(full_name, email, password)
-                    if ok and auth_data:
-                        st.success(msg)
-                        _set_authenticated_user(auth_data)
-                    elif ok:
-                        st.success(msg)
+                    auth_limit = _check_auth_rate_limit(email)
+                    if auth_limit:
+                        st.warning(auth_limit)
                     else:
-                        st.error(msg)
+                        with st.spinner("Creating your workspace..."):
+                            ok, msg, auth_data = register_user(full_name, email, password)
+                        if ok and auth_data:
+                            st.success(msg)
+                            _set_authenticated_user(auth_data)
+                        elif ok:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
 
         st.markdown(
             "<div style='text-align:center; font-size:0.85rem; color:#94A3B8; margin:0.4rem 0;'>Already have an account?</div>",
@@ -193,12 +235,16 @@ def _render_forgot_password_card() -> None:
                 if not ok_email:
                     st.error(err_email)
                 else:
-                    with st.spinner("Sending reset link..."):
-                        ok, msg = send_password_reset(email)
-                    if ok:
-                        st.success(msg)
+                    auth_limit = _check_auth_rate_limit(email)
+                    if auth_limit:
+                        st.warning(auth_limit)
                     else:
-                        st.error(msg)
+                        with st.spinner("Sending reset link..."):
+                            ok, msg = send_password_reset(email)
+                        if ok:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
 
         if st.button("Back to Login", key="btn_go_login_from_forgot", use_container_width=True):
             st.session_state["public_view"] = "login"

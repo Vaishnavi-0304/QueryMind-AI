@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 import sqlite3
 from typing import Any, Dict
 
@@ -11,11 +12,15 @@ import plotly.express as px
 import streamlit as st
 
 from components.ui_components import (
+    build_export_filename,
+    clear_database_scoped_state,
     get_db_bytes_cache,
     load_user_databases_cached,
     render_active_db_selector,
     render_empty_state,
     render_page_header,
+    result_matches_database,
+    set_active_database,
 )
 from services.ai_service import PROVIDER_NAMES, generate_sql, get_configured_providers
 from services.database_service import fetch_database_bytes
@@ -25,10 +30,106 @@ from services.schema_service import (
     generate_example_questions,
     inspect_sqlite_schema,
 )
-from services.sql_service import execute_readonly_query, validate_sql
-from utils.helpers import df_to_csv_bytes, truncate_text
-from utils.security import check_rate_limit, get_max_result_rows, redact_secrets
+from services.sql_service import execute_readonly_query, format_sql_query, validate_sql
+from utils.chart_recommender import recommend_charts
+from utils.helpers import df_to_csv_bytes, pluralize, truncate_text
+from utils.security import (
+    check_rate_limit,
+    detect_sensitive_columns,
+    format_user_error,
+    get_max_result_rows,
+    redact_secrets,
+)
 from utils.validators import validate_question
+
+
+def _normalize_sql_for_compare(sql: str | None) -> str:
+    """Normalize whitespace and trailing semicolons to detect meaningful SQL edits."""
+    if not sql:
+        return ""
+    return re.sub(r"\s+", " ", str(sql).strip().rstrip(";").strip()).lower()
+
+
+def _is_manual_history_label(question: str | None) -> bool:
+    """Return True if a stored history label represents manual or edited SQL."""
+    text = (question or "").strip()
+    return text.startswith(("Manually edited SQL:", "Custom SQL:"))
+
+
+def _resolve_execution_metadata(
+    executed_sql: str,
+    last_res: Dict[str, Any] | None,
+    question_text: str,
+    default_prefix: str = "Custom SQL",
+) -> Dict[str, str]:
+    """
+    Determine accurate history metadata for a SQL execution or manual save:
+    - Unmodified AI SQL keeps the original question, AI explanation, and provider.
+    - Manually edited AI SQL is labeled with the executed SQL and preserves the
+      original AI question separately inside the explanation.
+    - Direct SQL without AI context is labeled with the executed SQL snippet.
+    """
+    cleaned_sql = executed_sql.strip()
+    norm_exec = _normalize_sql_for_compare(cleaned_sql)
+    snippet = truncate_text(cleaned_sql, 90)
+
+    if isinstance(last_res, dict):
+        source = last_res.get("source", "")
+        ai_sql = last_res.get("ai_sql") or (last_res.get("sql") if source == "ai" else "")
+        ai_question = (last_res.get("ai_question") or "").strip()
+        if not ai_question and source == "ai":
+            candidate_q = (last_res.get("question") or "").strip()
+            if not _is_manual_history_label(candidate_q):
+                ai_question = candidate_q
+
+        norm_ai = _normalize_sql_for_compare(ai_sql)
+        norm_last = _normalize_sql_for_compare(last_res.get("sql"))
+
+        # Case 1: Executed SQL matches unmodified AI-generated SQL
+        if norm_ai and norm_exec == norm_ai:
+            return {
+                "question": ai_question or (question_text or "").strip() or f"{default_prefix}: {snippet}",
+                "explanation": last_res.get("explanation") or "Executed AI-generated read-only SQL query.",
+                "provider": last_res.get("provider") or "AI",
+                "source": "ai",
+                "ai_sql": ai_sql,
+                "ai_question": ai_question,
+            }
+
+        # Case 2: User previously ran AI SQL, then manually edited it
+        if norm_ai and norm_exec != norm_ai:
+            explanation = "Executed manually edited SQL (modified from the original AI-generated query)."
+            if ai_question:
+                explanation = f"{explanation}\nOriginal AI question: {ai_question}"
+            return {
+                "question": f"Manually edited SQL: {snippet}",
+                "explanation": explanation,
+                "provider": "Manual SQL",
+                "source": "edited_ai",
+                "ai_sql": ai_sql,
+                "ai_question": ai_question,
+            }
+
+        # Case 3: Re-running an already manual/custom SQL query unchanged
+        if source == "manual" and norm_last and norm_exec == norm_last:
+            return {
+                "question": f"{default_prefix}: {snippet}",
+                "explanation": last_res.get("explanation") or "Executed validated read-only SQL query.",
+                "provider": "Manual SQL",
+                "source": "manual",
+                "ai_sql": "",
+                "ai_question": "",
+            }
+
+    # Case 4: Direct manual SQL with no matching AI-generated query
+    return {
+        "question": f"{default_prefix}: {snippet}",
+        "explanation": "Executed validated read-only SQL query.",
+        "provider": "Manual SQL",
+        "source": "manual",
+        "ai_sql": "",
+        "ai_question": "",
+    }
 
 
 def _apply_reuse_payload() -> None:
@@ -37,14 +138,23 @@ def _apply_reuse_payload() -> None:
     if not isinstance(payload, dict):
         return
     if payload.get("database_id"):
-        st.session_state["active_database_id"] = payload["database_id"]
-    st.session_state["ws_question_input"] = payload.get("question", "")
-    st.session_state["ws_sql_editor"] = payload.get("sql", "")
+        set_active_database(payload["database_id"], clear_selectors=True)
+    else:
+        clear_database_scoped_state(clear_selectors=False)
+
+    reused_q = payload.get("question", "")
+    reused_sql = payload.get("sql", "") or ""
+    is_manual = _is_manual_history_label(reused_q)
+    st.session_state["ws_question_input"] = "" if is_manual else reused_q
+    st.session_state["ws_sql_editor"] = reused_sql
     st.session_state["ws_last_result"] = {
-        "question": payload.get("question", ""),
-        "sql": payload.get("sql", "") or None,
+        "question": reused_q,
+        "sql": reused_sql or None,
         "explanation": payload.get("explanation", ""),
         "provider": payload.get("provider", "Reused"),
+        "source": "manual" if is_manual else ("ai" if reused_sql else ""),
+        "ai_sql": "" if is_manual else reused_sql,
+        "ai_question": "" if is_manual else reused_q,
         "df": None,
         "truncated": False,
         "elapsed_ms": 0,
@@ -54,31 +164,80 @@ def _apply_reuse_payload() -> None:
     }
 
 
-def _render_quick_chart(df: pd.DataFrame) -> None:
-    """Render an automatic interactive Plotly chart when suitable columns exist."""
+def _ensure_unique_chart_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy with clean RangeIndex and unique string column names for Plotly."""
+    clean = df.reset_index(drop=True).copy()
+    seen: dict[str, int] = {}
+    unique_cols: list[str] = []
+    for raw_col in clean.columns:
+        base = str(raw_col)
+        count = seen.get(base, 0)
+        if count == 0:
+            unique_cols.append(base)
+        else:
+            candidate = f"{base}_{count + 1}"
+            while candidate in seen:
+                count += 1
+                candidate = f"{base}_{count + 1}"
+            unique_cols.append(candidate)
+            seen[candidate] = 1
+        seen[base] = count + 1
+    clean.columns = unique_cols
+    return clean
+
+
+def _render_quick_chart(df: pd.DataFrame, database_id: str) -> None:
+    """Render an automatic interactive Plotly chart with smart recommendations."""
     if df.empty or len(df.columns) < 2:
         st.info("Need at least 2 columns and 1 row to build a visualization.")
         return
 
-    numeric_cols = df.select_dtypes(include="number").columns.tolist()
-    all_cols = df.columns.tolist()
+    chart_df = _ensure_unique_chart_columns(df)
+    numeric_cols = chart_df.select_dtypes(include="number").columns.tolist()
+    all_cols = chart_df.columns.tolist()
     if not numeric_cols:
         st.info("No numeric columns detected in the query result to plot.")
         return
 
-    non_numeric = [c for c in all_cols if c not in numeric_cols]
-    default_x = non_numeric[0] if non_numeric else all_cols[0]
+    recs = recommend_charts(chart_df)
+    default_type = "Bar"
+    default_x = next((c for c in all_cols if c not in numeric_cols), all_cols[0])
     default_y = numeric_cols[0]
+    if recs:
+        top = recs[0]
+        if top["chart_type"] in ("Bar", "Line", "Scatter", "Pie"):
+            default_type = top["chart_type"]
+        if top["x_col"] in all_cols:
+            default_x = top["x_col"]
+        if top["y_col"] in numeric_cols:
+            default_y = top["y_col"]
+        st.caption(f"Recommended chart: **{top['chart_type']}** — {top['reason']}")
 
+    chart_options = ["Bar", "Line", "Scatter", "Pie"]
     c1, c2, c3 = st.columns(3)
     with c1:
-        chart_type = st.selectbox("Chart Type", ["Bar", "Line", "Scatter", "Pie"], key="ws_chart_type")
+        chart_type = st.selectbox(
+            "Chart Type",
+            chart_options,
+            index=chart_options.index(default_type),
+            key=f"ws_chart_type_{database_id}",
+        )
     with c2:
-        x_col = st.selectbox("X-Axis / Category", all_cols, index=all_cols.index(default_x), key="ws_chart_x")
+        x_col = st.selectbox(
+            "X-Axis / Category",
+            all_cols,
+            index=all_cols.index(default_x),
+            key=f"ws_chart_x_{database_id}",
+        )
     with c3:
-        y_col = st.selectbox("Y-Axis / Value", numeric_cols, index=numeric_cols.index(default_y), key="ws_chart_y")
+        y_col = st.selectbox(
+            "Y-Axis / Value",
+            numeric_cols,
+            index=numeric_cols.index(default_y),
+            key=f"ws_chart_y_{database_id}",
+        )
 
-    plot_df = df.head(50)
+    plot_df = chart_df.head(50).reset_index(drop=True)
     try:
         if chart_type == "Bar":
             fig = px.bar(plot_df, x=x_col, y=y_col, template="plotly_dark", color_discrete_sequence=["#3B82F6"])
@@ -130,9 +289,8 @@ def render(auth_user: Dict[str, Any]) -> None:
     configured_providers = get_configured_providers()
     if not configured_providers:
         st.warning(
-            "**AI Providers Not Configured:** Add at least one of `GEMINI_API_KEY`, "
-            "`GROQ_API_KEY`, or `OPENROUTER_API_KEY` to Streamlit Secrets to enable "
-            "natural-language SQL generation. You can still write and run read-only SQL manually below."
+            "**AI Service Not Configured:** Add an AI API key to Streamlit Secrets "
+            "to enable natural-language SQL generation. You can still write and run read-only SQL manually below."
         )
 
     # Top controls: Database selector + Provider preference + Quick reuse
@@ -173,6 +331,11 @@ def render(auth_user: Dict[str, Any]) -> None:
     if not selected_db:
         return
 
+    # Defense-in-depth: never allow a result missing database_id or belonging to another DB to remain visible
+    stale_res = st.session_state.get("ws_last_result")
+    if stale_res is not None and not result_matches_database(stale_res, selected_db["id"]):
+        clear_database_scoped_state(clear_selectors=False)
+
     with st.spinner("Connecting to your database..."):
         ok_bytes, err_bytes, db_bytes = fetch_database_bytes(
             access_token, user_id, selected_db, cache=get_db_bytes_cache()
@@ -184,12 +347,21 @@ def render(auth_user: Dict[str, Any]) -> None:
     try:
         schema = inspect_sqlite_schema(db_bytes, selected_db.get("database_name", "Database"))
     except Exception as exc:
-        st.error(f"Could not read schema from database: {exc}")
+        st.error(format_user_error(exc, context="database"))
         return
 
     schema_text = format_schema_for_ai(schema)
     allowed_tables = schema["table_names"]
     example_questions = generate_example_questions(schema, limit=4)
+
+    all_schema_cols = [c["name"] for t in schema.get("tables", []) for c in t.get("columns", [])]
+    sensitive_found = sorted(set(detect_sensitive_columns(all_schema_cols)))
+    if sensitive_found:
+        st.caption(
+            "Sensitive-looking column names detected (best-effort heuristic): "
+            f"{', '.join(sensitive_found[:6])}. Only schema metadata and your question are sent for AI SQL generation—"
+            "avoid placing secrets or personal records in questions."
+        )
 
     # Split main workspace & compact live schema rail
     main_col, schema_col = st.columns([2.25, 1.0], gap="large")
@@ -248,7 +420,12 @@ def render(auth_user: Dict[str, Any]) -> None:
             if not valid_q:
                 st.error(q_err)
             else:
-                limit_err = check_rate_limit(st.session_state)
+                limit_err = check_rate_limit(
+                    st.session_state,
+                    bucket_key="ai_sql",
+                    user_id=user_id,
+                    label="AI query",
+                )
                 if limit_err:
                     st.warning(limit_err)
                 else:
@@ -273,6 +450,9 @@ def render(auth_user: Dict[str, Any]) -> None:
                                     "sql": None,
                                     "explanation": explanation,
                                     "provider": provider_used,
+                                    "source": "ai",
+                                    "ai_sql": "",
+                                    "ai_question": question_text.strip(),
                                     "df": None,
                                     "truncated": False,
                                     "elapsed_ms": 0,
@@ -303,6 +483,9 @@ def render(auth_user: Dict[str, Any]) -> None:
                                         "sql": gen_sql,
                                         "explanation": explanation,
                                         "provider": provider_used,
+                                        "source": "ai",
+                                        "ai_sql": gen_sql,
+                                        "ai_question": question_text.strip(),
                                         "df": df,
                                         "truncated": truncated,
                                         "elapsed_ms": elapsed_ms,
@@ -324,8 +507,9 @@ def render(auth_user: Dict[str, Any]) -> None:
                                         execution_ms=elapsed_ms,
                                     )
                                 except (ValueError, sqlite3.DatabaseError) as exec_err:
-                                    err_msg = redact_secrets(str(exec_err))
-                                    st.error(f"Query execution blocked or failed: {err_msg}")
+                                    err_msg = format_user_error(exec_err, context="sql")
+                                    st.session_state.pop("ws_last_result", None)
+                                    st.error(err_msg)
                                     save_query_history(
                                         access_token=access_token,
                                         user_id=user_id,
@@ -343,6 +527,9 @@ def render(auth_user: Dict[str, Any]) -> None:
                                     "sql": gen_sql,
                                     "explanation": explanation,
                                     "provider": provider_used,
+                                    "source": "ai",
+                                    "ai_sql": gen_sql,
+                                    "ai_question": question_text.strip(),
                                     "df": None,
                                     "truncated": False,
                                     "elapsed_ms": 0,
@@ -352,7 +539,7 @@ def render(auth_user: Dict[str, Any]) -> None:
                                 }
                                 st.success("SQL generated! Review it below and click **Run SQL** to execute.")
                         except Exception as exc:
-                            st.error(redact_secrets(str(exc)))
+                            st.error(format_user_error(exc, context="AI service"))
 
     # Right Schema Reference Rail
     with schema_col:
@@ -361,13 +548,13 @@ def render(auth_user: Dict[str, Any]) -> None:
                 f"""
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                     <strong style="color:#F8FAFC;">Live Schema</strong>
-                    <span class="qm-badge qm-badge-info">{schema['table_count']} Tables</span>
+                    <span class="qm-badge qm-badge-info">{pluralize(schema['table_count'], 'Table')}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
             for tbl in schema["tables"][:12]:
-                r_lbl = f"{tbl['row_count']:,} rows" if isinstance(tbl.get("row_count"), int) else ""
+                r_lbl = pluralize(tbl["row_count"], "row") if isinstance(tbl.get("row_count"), int) else ""
                 with st.expander(f"{tbl['name']} ({len(tbl['columns'])})", expanded=False):
                     for col in tbl["columns"]:
                         tag = ""
@@ -387,21 +574,56 @@ def render(auth_user: Dict[str, Any]) -> None:
 
     st.markdown('<div class="qm-divider"></div>', unsafe_allow_html=True)
 
-    # SQL Editor & Manual Read-Only Execution
+    # SQL Editor & Formatting/Copy/Clear Actions (UI 03 & UI 04)
     last_res = st.session_state.get("ws_last_result")
+    pending_sql = st.session_state.pop("_pending_ws_sql", None)
+    if pending_sql is not None:
+        st.session_state["ws_sql_editor"] = pending_sql
     st.session_state.setdefault("ws_sql_editor", "")
+
+    st.markdown(
+        '<div class="qm-sql-editor-label">'
+        "<span>SQL Query Editor · Read-Only SELECT</span>"
+        "<span style='color:#64748B;font-weight:500;'>SQLite Dialect</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
     sql_editor_value = st.text_area(
         "SQL Query Editor (Read-Only SELECT Only)",
-        height=130,
+        label_visibility="collapsed",
+        height=145,
         placeholder="SELECT * FROM your_table LIMIT 10;",
         key="ws_sql_editor",
     )
 
-    act_run, act_save, _ = st.columns([1.2, 1.3, 2.5])
+    if sql_editor_value.strip():
+        with st.expander("Syntax-Highlighted SQL Preview (Click top-right icon to Copy SQL)", expanded=False):
+            st.markdown('<div class="qm-sql-preview-wrap">', unsafe_allow_html=True)
+            st.code(sql_editor_value.strip(), language="sql")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+    act_run, act_fmt, act_clear, act_save, _ = st.columns([1.2, 1.15, 1.1, 1.3, 1.25])
     with act_run:
         clicked_run_manual = st.button("▶ Run SQL", type="primary", use_container_width=True, key="ws_run_manual")
+    with act_fmt:
+        clicked_format_sql = st.button("✨ Format SQL", use_container_width=True, key="ws_format_sql")
+    with act_clear:
+        clicked_clear_sql = st.button("✕ Clear Editor", use_container_width=True, key="ws_clear_sql")
     with act_save:
         clicked_save_manual = st.button("💾 Save to History", use_container_width=True, key="ws_save_manual")
+
+    if clicked_format_sql:
+        fmt_ok, fmt_out = format_sql_query(sql_editor_value)
+        if fmt_ok:
+            st.session_state["_pending_ws_sql"] = fmt_out
+            st.toast("SQL formatted cleanly (not executed).", icon="✨")
+            st.rerun()
+        else:
+            st.warning(format_user_error(fmt_out, context="sql"))
+
+    if clicked_clear_sql:
+        st.session_state["_pending_ws_sql"] = ""
+        st.rerun()
 
     if clicked_run_manual:
         ok_sql, sql_err = validate_sql(sql_editor_value, allowed_tables=allowed_tables)
@@ -415,22 +637,20 @@ def render(auth_user: Dict[str, Any]) -> None:
                         query=sql_editor_value,
                         allowed_tables=allowed_tables,
                     )
-                    q_label = (question_text or "").strip() or "Custom SQL query"
-                    exp_text = (
-                        last_res.get("explanation", "")
-                        if last_res and last_res.get("sql") == sql_editor_value.strip()
-                        else "Executed validated read-only SQL query."
-                    )
-                    prov = (
-                        last_res.get("provider", "Manual SQL")
-                        if last_res and last_res.get("sql") == sql_editor_value.strip()
-                        else "Manual SQL"
+                    meta = _resolve_execution_metadata(
+                        executed_sql=sql_editor_value,
+                        last_res=last_res,
+                        question_text=question_text,
+                        default_prefix="Custom SQL",
                     )
                     st.session_state["ws_last_result"] = {
-                        "question": q_label,
+                        "question": meta["question"],
                         "sql": sql_editor_value.strip(),
-                        "explanation": exp_text,
-                        "provider": prov,
+                        "explanation": meta["explanation"],
+                        "provider": meta["provider"],
+                        "source": meta["source"],
+                        "ai_sql": meta["ai_sql"],
+                        "ai_question": meta["ai_question"],
                         "df": df,
                         "truncated": truncated,
                         "elapsed_ms": elapsed_ms,
@@ -443,17 +663,18 @@ def render(auth_user: Dict[str, Any]) -> None:
                         user_id=user_id,
                         database_id=selected_db["id"],
                         database_name=selected_db["database_name"],
-                        question=q_label,
+                        question=meta["question"],
                         generated_sql=sql_editor_value.strip(),
-                        explanation=exp_text,
-                        provider=prov,
+                        explanation=meta["explanation"],
+                        provider=meta["provider"],
                         execution_status="success",
                         result_df=df,
                         execution_ms=elapsed_ms,
                     )
                     last_res = st.session_state["ws_last_result"]
                 except (ValueError, sqlite3.DatabaseError) as exec_err:
-                    st.error(f"Query failed: {redact_secrets(str(exec_err))}")
+                    st.session_state.pop("ws_last_result", None)
+                    st.error(format_user_error(exec_err, context="sql"))
 
     if clicked_save_manual:
         if not sql_editor_value.strip():
@@ -461,37 +682,51 @@ def render(auth_user: Dict[str, Any]) -> None:
         else:
             df_to_save = (
                 last_res.get("df")
-                if last_res and last_res.get("executed") and last_res.get("sql") == sql_editor_value.strip()
+                if last_res
+                and last_res.get("executed")
+                and _normalize_sql_for_compare(last_res.get("sql"))
+                == _normalize_sql_for_compare(sql_editor_value)
                 else None
+            )
+            meta = _resolve_execution_metadata(
+                executed_sql=sql_editor_value,
+                last_res=last_res,
+                question_text=question_text,
+                default_prefix="Custom SQL",
             )
             ok_save, save_err, _ = save_query_history(
                 access_token=access_token,
                 user_id=user_id,
                 database_id=selected_db["id"],
                 database_name=selected_db["database_name"],
-                question=(question_text or "").strip() or "Saved SQL query",
+                question=meta["question"],
                 generated_sql=sql_editor_value.strip(),
-                explanation=(last_res or {}).get("explanation", "Saved from Query Workspace."),
-                provider=(last_res or {}).get("provider", "Manual SQL"),
+                explanation=meta["explanation"],
+                provider=meta["provider"],
                 execution_status="success" if df_to_save is not None else "no_sql",
                 result_df=df_to_save,
-                execution_ms=int((last_res or {}).get("elapsed_ms") or 0),
+                execution_ms=int((last_res or {}).get("elapsed_ms") or 0) if df_to_save is not None else 0,
             )
             if ok_save:
                 st.success("Query saved to your personal history!")
             else:
                 st.error(save_err)
 
-    # Results Section
+    # Results Section — strictly verify result belongs to the active database
     last_res = st.session_state.get("ws_last_result")
     if not last_res:
         return
+    if not result_matches_database(last_res, selected_db["id"]):
+        st.session_state.pop("ws_last_result", None)
+        return
 
+    active_db_id = str(selected_db["id"])
     st.markdown("### Query Results")
     if last_res.get("sql"):
         with st.container(border=True):
+            source_label = "Executed SQL (Manually Edited)" if last_res.get("source") == "edited_ai" else "Formatted SQL"
             st.markdown(
-                "<div style='margin-bottom:8px;'><strong>Formatted SQL</strong></div>",
+                f"<div style='margin-bottom:8px;'><strong>{source_label}</strong></div>",
                 unsafe_allow_html=True,
             )
             # Native st.code provides a built-in one-click Copy button
@@ -502,7 +737,7 @@ def render(auth_user: Dict[str, Any]) -> None:
         st.info(last_res.get("explanation") or "No SQL could be generated for that question.")
 
     result_df = last_res.get("df")
-    if isinstance(result_df, pd.DataFrame):
+    if isinstance(result_df, pd.DataFrame) and last_res.get("executed") is True:
         m1, m2, m3 = st.columns(3)
         with m1:
             st.metric("Rows Returned", f"{len(result_df):,}")
@@ -518,13 +753,78 @@ def render(auth_user: Dict[str, Any]) -> None:
 
         res_tab_table, res_tab_chart = st.tabs(["📋 Result Table", "📊 Quick Chart"])
         with res_tab_table:
-            st.dataframe(result_df, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="⬇ Download Results as CSV",
-                data=df_to_csv_bytes(result_df),
-                file_name="querymind_results.csv",
-                mime="text/csv",
-                key="ws_download_csv",
-            )
+            if result_df.empty:
+                render_empty_state(
+                    "🔍",
+                    "No matching rows returned",
+                    "Your query executed successfully, but no records matched the criteria. Try broadening your filters.",
+                )
+            st.dataframe(result_df, use_container_width=True, hide_index=True, height=380)
+            # Validate active database ID before generating CSV export or full-screen modal
+            if result_matches_database(last_res, active_db_id):
+                export_name = build_export_filename(
+                    selected_db.get("database_name", "querymind"),
+                    suffix="results",
+                    ext="csv",
+                )
+                dl_col, fs_col, _ = st.columns([1.5, 1.4, 2.1])
+                with dl_col:
+                    try:
+                        csv_bytes = df_to_csv_bytes(result_df)
+                        st.download_button(
+                            label="⬇ Download Results as CSV",
+                            data=csv_bytes,
+                            file_name=export_name,
+                            mime="text/csv",
+                            key=f"ws_download_csv_{active_db_id}",
+                            use_container_width=True,
+                        )
+                    except Exception as exp_err:
+                        st.error(format_user_error(exp_err, context="export"))
+                with fs_col:
+                    if st.button(
+                        "⛶ Full-Screen Results",
+                        key=f"ws_fullscreen_{active_db_id}",
+                        use_container_width=True,
+                    ):
+                        _show_fullscreen_results(
+                            df=result_df,
+                            sql_text=last_res.get("sql", ""),
+                            database_name=selected_db.get("database_name", "Database"),
+                            export_name=export_name,
+                            elapsed_ms=int(last_res.get("elapsed_ms", 0)),
+                            truncated=bool(last_res.get("truncated")),
+                        )
         with res_tab_chart:
-            _render_quick_chart(result_df)
+            if result_matches_database(last_res, active_db_id):
+                _render_quick_chart(result_df, database_id=active_db_id)
+
+
+@st.dialog("Query Results — Full-Screen View", width="large")
+def _show_fullscreen_results(
+    df: pd.DataFrame,
+    sql_text: str,
+    database_name: str,
+    export_name: str,
+    elapsed_ms: int,
+    truncated: bool,
+) -> None:
+    """Expanded modal table viewer for comfortable inspection on Streamlit Community Cloud."""
+    st.caption(
+        f"Database: **{database_name}** · {pluralize(len(df), 'row')} · "
+        f"{pluralize(len(df.columns), 'column')} · {elapsed_ms} ms"
+        + (" · (truncated to safety limit)" if truncated else "")
+    )
+    if sql_text:
+        st.code(sql_text, language="sql")
+    st.dataframe(df, use_container_width=True, hide_index=True, height=540)
+    try:
+        st.download_button(
+            label="⬇ Download CSV",
+            data=df_to_csv_bytes(df),
+            file_name=export_name,
+            mime="text/csv",
+            key="ws_fullscreen_download_csv",
+        )
+    except Exception as exp_err:
+        st.error(format_user_error(exp_err, context="export"))

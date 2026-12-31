@@ -100,7 +100,9 @@ QueryMind-AI/
 │   └── helpers.py                # Formatting, CSV export & JSON snapshots
 └── assets/
     ├── style.css                 # Custom dark navy SaaS stylesheet
-    └── logo.png                  # QueryMind AI brand mark
+    ├── logo_full.png             # Complete circular logo with name & tagline
+    ├── logo.png                  # Circular logo for compact UI placements
+    └── favicon.png               # Simplified circular browser tab icon
 ```
 
 ---
@@ -176,6 +178,14 @@ Open `http://localhost:8501` in your browser.
 4. Click **Advanced settings… → Secrets** and paste the same TOML keys from `.streamlit/secrets.toml.example` with your real values.
 5. Click **Deploy**.
 6. Update your Supabase **Authentication → URL Configuration → Site URL** to your new `https://<your-app>.streamlit.app` URL.
+
+---
+
+## Upload Limits & Platform Constraints
+
+- **Maximum upload size (supported)**: **50 MB per file** for both SQLite (`.db`, `.sqlite`, `.sqlite3`) and CSV (`.csv`) uploads, matching the current Supabase Storage Free plan limit of 50 MB per individual file (1 GB total storage).
+- **Internal application configuration**: The internal limit (`DEFAULT_MAX_UPLOAD_MB = 200` in `utils/security.py`, `maxUploadSize = 200` in `.streamlit/config.toml`, and `MAX_UPLOAD_SIZE_MB` in Streamlit Secrets) remains configurable for environments with higher storage ceilings (such as Supabase Pro/Team or self-hosted deployments).
+- **Memory optimization**: QueryMind AI streams uploads to temp files and converts CSVs in 50,000-row chunks to keep memory usage bounded on Streamlit Community Cloud (~1 GB RAM), while skipping session RAM caching for databases larger than 25 MB.
 
 ---
 

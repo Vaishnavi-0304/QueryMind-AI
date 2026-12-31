@@ -41,7 +41,7 @@ def render_sidebar(user: Dict[str, Any], on_logout: Callable[[], None]) -> str:
             <div style="padding:10px 12px; border-radius:12px;
                         background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.14);
                         margin-bottom:14px;">
-                <div style="font-size:0.7rem; color:#64748B; text-transform:uppercase;
+                <div style="font-size:0.7rem; color:#94A3B8; text-transform:uppercase;
                             letter-spacing:0.1em; font-weight:700;">Workspace</div>
                 <div style="font-size:0.93rem; font-weight:700; color:#F8FAFC;
                             margin-top:2px; white-space:nowrap; overflow:hidden;
@@ -64,6 +64,10 @@ def render_sidebar(user: Dict[str, Any], on_logout: Callable[[], None]) -> str:
             ):
                 if current_page != page_key:
                     st.session_state["current_page"] = page_key
+                    try:
+                        st.query_params["page"] = page_key
+                    except Exception:
+                        pass
                     st.rerun()
 
         st.markdown('<div class="qm-divider"></div>', unsafe_allow_html=True)
@@ -74,7 +78,7 @@ def render_sidebar(user: Dict[str, Any], on_logout: Callable[[], None]) -> str:
 
         st.markdown(
             """
-            <div style="margin-top:1.5rem; font-size:0.72rem; color:#64748B; line-height:1.5;">
+            <div style="margin-top:1.5rem; font-size:0.72rem; color:#94A3B8; line-height:1.5;">
                 <div style="color:#34D399; font-weight:700; margin-bottom:2px;">
                     ● Read-Only SQL Shield Active
                 </div>

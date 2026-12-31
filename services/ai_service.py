@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Tuple
 
 import requests
 
 from services.sql_service import validate_sql
-from utils.security import DEFAULT_MAX_SQL_LENGTH, get_secret, redact_secrets
+from utils.security import (
+    DEFAULT_MAX_SQL_LENGTH,
+    get_secret,
+    redact_secrets,
+    redact_sensitive_values,
+)
+
+logger = logging.getLogger("querymind")
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
@@ -213,11 +221,12 @@ def generate_sql(
     configured = get_configured_providers()
     if not configured:
         raise RuntimeError(
-            "No AI provider API keys are configured. Add GEMINI_API_KEY, GROQ_API_KEY, "
-            "or OPENROUTER_API_KEY to Streamlit Secrets."
+            "The AI service is not configured yet. Add an API key in Streamlit Secrets or run a SQL query directly."
         )
 
-    prompt = _build_sql_prompt(question.strip(), schema_text)
+    safe_question = redact_sensitive_values(question.strip())
+    safe_schema = redact_sensitive_values(schema_text)
+    prompt = _build_sql_prompt(safe_question, safe_schema)
     sql_schema = {
         "type": "object",
         "properties": {
@@ -249,8 +258,12 @@ def generate_sql(
         except Exception as exc:
             errors.append(f"{name}: {redact_secrets(str(exc))[:140]}")
 
-    detail = " | ".join(errors) if errors else "No provider responded."
-    raise RuntimeError(f"All configured AI providers failed. ({detail})")
+    if errors:
+        logger.warning("AI SQL generation failed across providers: %s", " | ".join(errors))
+    raise RuntimeError(
+        "The AI service is temporarily unavailable and could not generate SQL right now. "
+        "Please try again shortly or write a SQL query directly."
+    )
 
 
 def generate_data_insights(
@@ -265,16 +278,16 @@ def generate_data_insights(
     """
     if not get_configured_providers():
         raise RuntimeError(
-            "No AI provider API keys are configured. Add GEMINI_API_KEY, GROQ_API_KEY, "
-            "or OPENROUTER_API_KEY to Streamlit Secrets."
+            "The AI service is not configured yet. Add an API key in Streamlit Secrets to generate AI insights."
         )
 
+    safe_profile = redact_sensitive_values(profile_summary)
     prompt = f"""
 You are a senior data analyst for QueryMind AI.
 Analyze the statistical summary below for table "{table_name}" inside database "{dataset_name}".
 
 Summary statistics:
-{profile_summary}
+{safe_profile}
 
 Return ONLY valid JSON with this exact structure (no markdown fences):
 {{
@@ -313,5 +326,6 @@ Return ONLY valid JSON with this exact structure (no markdown fences):
         except Exception as exc:
             errors.append(f"{name}: {redact_secrets(str(exc))[:140]}")
 
-    detail = " | ".join(errors) if errors else "No provider responded."
-    raise RuntimeError(f"Could not generate AI insights right now. ({detail})")
+    if errors:
+        logger.warning("AI insights generation failed across providers: %s", " | ".join(errors))
+    raise RuntimeError("Could not generate AI insights right now. Please try again in a moment.")

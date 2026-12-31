@@ -13,9 +13,10 @@ from components.ui_components import (
     render_metric_card,
     render_page_header,
     render_status_badge,
+    set_active_database,
 )
 from services.history_service import count_user_queries, list_user_history
-from utils.helpers import format_timestamp, get_display_name, truncate_text
+from utils.helpers import format_timestamp, get_display_name, pluralize, truncate_text
 
 
 def render(auth_user: Dict[str, Any]) -> None:
@@ -41,9 +42,12 @@ def render(auth_user: Dict[str, Any]) -> None:
 
     active_db_count = len(databases)
     total_tables = sum(int(d.get("table_count") or 0) for d in databases)
+    executed_count = int(counts.get("executed", counts["success"] + counts["error"]))
+    success_count = int(counts.get("success", 0))
+    error_count = int(counts.get("error", 0))
     success_rate = (
-        f"{round((counts['success'] / counts['total']) * 100)}%"
-        if counts["total"] > 0
+        f"{round((success_count / executed_count) * 100)}%"
+        if executed_count > 0
         else "—"
     )
 
@@ -53,22 +57,44 @@ def render(auth_user: Dict[str, Any]) -> None:
         render_metric_card(
             "Uploaded Databases",
             active_db_count,
-            f"{total_tables} queryable tables" if total_tables else "Upload SQLite or CSV",
+            f"{pluralize(total_tables, 'queryable table')}" if total_tables else "Upload SQLite or CSV",
         )
     with c2:
         render_metric_card(
             "Queries Executed",
-            counts["total"],
-            f"{counts['success']} successful runs",
+            executed_count,
+            f"{pluralize(success_count, 'successful run')} · {error_count:,} failed",
         )
     with c3:
         render_metric_card(
             "Success Rate",
             success_rate,
-            "Read-only validated SQL",
+            f"Based on {pluralize(executed_count, 'executed query')}" if executed_count > 0 else "No executed queries yet",
         )
 
-    st.markdown("<div style='height:1.5rem;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='height:1.15rem;'></div>", unsafe_allow_html=True)
+
+    # Quick Actions Bar (UI 02)
+    st.markdown("### Quick Actions")
+    qa_actions = [
+        ("databases", "🗄️ Upload Database", "secondary"),
+        ("query_workspace", "⚡ Open Query Workspace", "primary"),
+        ("schema_explorer", "🧩 Explore Schema", "secondary"),
+        ("history", "🕘 View Query History", "secondary"),
+        ("insights", "📈 View Analytics", "secondary"),
+    ]
+    qa_cols = st.columns(len(qa_actions), gap="small")
+    for col, (target_page, label, btn_type) in zip(qa_cols, qa_actions):
+        with col:
+            if st.button(label, key=f"dash_qa_{target_page}", type=btn_type, use_container_width=True):
+                st.session_state["current_page"] = target_page
+                try:
+                    st.query_params["page"] = target_page
+                except Exception:
+                    pass
+                st.rerun()
+
+    st.markdown("<div style='height:1.35rem;'></div>", unsafe_allow_html=True)
 
     left_col, right_col = st.columns([1.45, 1.0], gap="large")
 
@@ -100,7 +126,7 @@ def render(auth_user: Dict[str, Any]) -> None:
                                     flex-wrap:wrap; gap:10px; align-items:center;">
                             <span>🗄️ {db_name}</span>
                             <span>·</span>
-                            <span>{rows} rows</span>
+                            <span>{pluralize(rows, 'row')}</span>
                             <span>·</span>
                             <span>{ts}</span>
                         </div>
@@ -156,7 +182,7 @@ def render(auth_user: Dict[str, Any]) -> None:
                             <div>{active_tag}</div>
                         </div>
                         <div style="font-size:0.8rem; color:#94A3B8; margin-top:4px;">
-                            {ftype} · {tcount} table(s) · {created}
+                            {ftype} · {pluralize(tcount, 'table')} · {created}
                         </div>
                         """,
                         unsafe_allow_html=True,
@@ -166,6 +192,6 @@ def render(auth_user: Dict[str, Any]) -> None:
                         key=f"dash_sel_db_{db['id']}",
                         use_container_width=True,
                     ):
-                        st.session_state["active_database_id"] = db["id"]
+                        set_active_database(db["id"])
                         st.session_state["current_page"] = "query_workspace"
                         st.rerun()
