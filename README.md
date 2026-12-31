@@ -169,6 +169,8 @@ streamlit run app.py
 Open `http://localhost:8501` in your browser.
 
 ---
+🚀 Live Demo
+Try QueryMind AI here: https://querymindai123.streamlit.app/
 
 ## Deploying to Streamlit Community Cloud
 
