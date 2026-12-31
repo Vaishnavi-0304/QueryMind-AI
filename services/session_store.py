@@ -99,6 +99,45 @@ def encrypt_refresh_token(refresh_token: str) -> str:
 
 
 def decrypt_refresh_token(cookie_value: str, max_age_seconds: int = SESSION_MAX_AGE_SECONDS) -> str | None:
+    """Decrypt and validate a stored session cookie value."""
+    raw = (cookie_value or "").strip()
+
+    if not raw:
+        logger.warning("Session cookie is empty.")
+        return None
+
+    try:
+        from urllib.parse import unquote
+
+        decoded = unquote(raw)
+        plaintext = _get_fernet().decrypt(
+            decoded.encode("ascii"),
+            ttl=max_age_seconds,
+        )
+        data = json.loads(plaintext.decode("utf-8"))
+
+        if not isinstance(data, dict):
+            logger.warning("Session cookie payload has an invalid format.")
+            return None
+
+        token = str(data.get("rt") or "").strip()
+
+        if not token:
+            logger.warning("Session cookie contains no refresh token.")
+            return None
+
+        logger.info("Session cookie decrypted successfully.")
+        return token
+
+    except InvalidToken:
+        logger.warning("Session cookie decryption failed or cookie expired.")
+    except Exception as exc:
+        logger.warning(
+            "Session cookie processing failed: %s",
+            type(exc).__name__,
+        )
+
+    return None
     """
     Decrypt and validate a stored session cookie value.
     Returns the refresh token string if authentic and unexpired, otherwise None.
